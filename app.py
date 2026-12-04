@@ -5,37 +5,95 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import uuid
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Query
+import boto3
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
+DATABASE_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
 DB_PATH = os.getenv("TMG_DB_PATH", "tmg_sandbox.db")
+MAX_SANDBOX_FILE_BYTES = 5 * 1024 * 1024
+ALLOWED_FILE_TYPES = {"application/pdf", "image/png", "image/jpeg", "text/plain"}
+
 app = FastAPI(
     title="Telegram Merchant Gateway — Sandbox",
-    version="0.1.0",
+    version="0.2.0",
     description="Sandbox-only merchant API. Simulated statuses never represent money movement.",
 )
+
+
+class ResultCursor:
+    """Normalize SQLite/libSQL tuple rows into mapping-like dictionaries."""
+    def __init__(self, cursor):
+        self.cursor = cursor
+        self.columns = [item[0] for item in (cursor.description or [])]
+
+    def _row(self, row):
+        return dict(zip(self.columns, tuple(row))) if row is not None else None
+
+    def fetchone(self):
+        return self._row(self.cursor.fetchone())
+
+    def fetchall(self):
+        return [self._row(row) for row in self.cursor.fetchall()]
+
+
+class DatabaseConnection:
+    def __init__(self, raw):
+        self.raw = raw
+
+    def execute(self, sql, params=()):
+        return ResultCursor(self.raw.execute(sql, params))
+
+    def executescript(self, script):
+        for statement in script.split(";"):
+            if statement.strip():
+                self.raw.execute(statement)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self.raw.commit()
+            else:
+                self.raw.rollback()
+        finally:
+            close = getattr(self.raw, "close", None)
+            if close:
+                close()
+        return False
+
+
+def connect() -> DatabaseConnection:
+    if DATABASE_URL:
+        if not DATABASE_AUTH_TOKEN:
+            raise RuntimeError("TURSO_AUTH_TOKEN is required when TURSO_DATABASE_URL is set")
+        import libsql
+        raw = libsql.connect(database=DATABASE_URL, auth_token=DATABASE_AUTH_TOKEN)
+    else:
+        raw = sqlite3.connect(DB_PATH)
+    return DatabaseConnection(raw)
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
 def init_db() -> None:
-    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True) if Path(DB_PATH).parent != Path(".") else None
+    if not DATABASE_URL and Path(DB_PATH).parent != Path("."):
+        Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     with connect() as db:
         db.executescript("""
         PRAGMA foreign_keys = ON;
@@ -75,6 +133,17 @@ def init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_events_merchant_created
             ON events(merchant_id, created_at DESC);
+        CREATE TABLE IF NOT EXISTS sandbox_files (
+            id TEXT PRIMARY KEY,
+            merchant_id TEXT NOT NULL REFERENCES merchants(id),
+            object_key TEXT UNIQUE NOT NULL,
+            filename TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sandbox_files_merchant_created
+            ON sandbox_files(merchant_id, created_at DESC);
         """)
 
 
@@ -158,8 +227,21 @@ class CreateOrder(BaseModel):
     description: str | None = Field(default=None, max_length=200)
 
 
-def order_dict(row: sqlite3.Row) -> dict[str, Any]:
-    return {key: row[key] for key in row.keys()}
+def order_dict(row: dict[str, Any]) -> dict[str, Any]:
+    return dict(row)
+
+
+def b2_client():
+    required = ("B2_ENDPOINT", "B2_REGION", "B2_BUCKET_NAME", "B2_KEY_ID", "B2_APPLICATION_KEY")
+    if not all(os.getenv(name, "").strip() for name in required):
+        raise HTTPException(status_code=503, detail="Sandbox file storage is not configured")
+    return boto3.client(
+        "s3",
+        endpoint_url=os.environ["B2_ENDPOINT"],
+        aws_access_key_id=os.environ["B2_KEY_ID"],
+        aws_secret_access_key=os.environ["B2_APPLICATION_KEY"],
+        region_name=os.environ["B2_REGION"],
+    )
 
 
 @app.on_event("startup")
@@ -169,12 +251,13 @@ def startup() -> None:
 
 @app.get("/")
 def root():
-    return {"name": "Telegram Merchant Gateway", "mode": "sandbox", "status": "running"}
+    return {"name": "Telegram Merchant Gateway", "mode": "sandbox", "status": "running",
+            "database": "turso" if DATABASE_URL else "local-sqlite"}
 
 
 @app.get("/health")
 def health():
-    return {"ok": True, "mode": "sandbox"}
+    return {"ok": True, "mode": "sandbox", "database": "turso" if DATABASE_URL else "local-sqlite"}
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
@@ -197,16 +280,14 @@ def create_order(payload: CreateOrder, merchant=Depends(merchant_auth)):
                  payload.amount_minor, payload.currency, payload.description,
                  "pending", timestamp, timestamp),
             )
-    except sqlite3.IntegrityError:
-        raise HTTPException(status_code=409, detail="merchant_order_id already exists")
+    except Exception as exc:
+        if "unique constraint" in str(exc).lower():
+            raise HTTPException(status_code=409, detail="merchant_order_id already exists")
+        raise
     return {
-        "id": order_id,
-        "merchant_order_id": payload.merchant_order_id,
-        "amount_minor": payload.amount_minor,
-        "currency": payload.currency,
-        "status": "pending",
-        "mode": "sandbox",
-        "created_at": timestamp,
+        "id": order_id, "merchant_order_id": payload.merchant_order_id,
+        "amount_minor": payload.amount_minor, "currency": payload.currency,
+        "status": "pending", "mode": "sandbox", "created_at": timestamp,
     }
 
 
@@ -216,7 +297,6 @@ def list_orders(
     offset: int = Query(default=0, ge=0),
     merchant=Depends(merchant_auth),
 ):
-    """List only the authenticated merchant's sandbox orders."""
     with connect() as db:
         rows = db.execute(
             "SELECT * FROM orders WHERE merchant_id=? ORDER BY created_at DESC LIMIT ? OFFSET ?",
@@ -226,13 +306,8 @@ def list_orders(
             "SELECT COUNT(*) AS count FROM orders WHERE merchant_id=?",
             (merchant["merchant_id"],),
         ).fetchone()["count"]
-    return {
-        "items": [{**order_dict(row), "mode": "sandbox"} for row in rows],
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-        "mode": "sandbox",
-    }
+    return {"items": [{**order_dict(row), "mode": "sandbox"} for row in rows],
+            "total": total, "limit": limit, "offset": offset, "mode": "sandbox"}
 
 
 @app.get("/v1/orders/{order_id}")
@@ -244,19 +319,11 @@ def get_order(order_id: str, merchant=Depends(merchant_auth)):
         ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Order not found")
-    result = order_dict(row)
-    result["mode"] = "sandbox"
-    return result
+    return {**order_dict(row), "mode": "sandbox"}
 
 
 @app.post("/sandbox/orders/{order_id}/simulate")
-def simulate_order(
-    order_id: str,
-    status: str,
-    request: Request,
-    merchant=Depends(merchant_auth),
-):
-    """Development-only state simulator. No payment is attempted."""
+def simulate_order(order_id: str, status: str, merchant=Depends(merchant_auth)):
     if os.getenv("TMG_ENABLE_SIMULATOR", "true").lower() != "true":
         raise HTTPException(status_code=404, detail="Not found")
     if status not in {"succeeded", "failed", "pending"}:
@@ -268,25 +335,15 @@ def simulate_order(
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Order not found")
-        db.execute(
-            "UPDATE orders SET status=?, updated_at=? WHERE id=?",
-            (status, now_iso(), order_id),
-        )
-    event = {
-        "id": "evt_test_" + uuid.uuid4().hex[:20],
-        "type": "order." + status,
-        "created_at": now_iso(),
-        "mode": "sandbox",
-        "data": {
-            "order_id": order_id,
-            "merchant_order_id": row["merchant_order_id"],
-            "status": status,
-            "amount_minor": row["amount_minor"],
-            "currency": row["currency"],
-        },
-    }
-    # Persist only a sandbox event. It remains unsigned and is never delivered.
-    with connect() as db:
+        db.execute("UPDATE orders SET status=?, updated_at=? WHERE id=?",
+                   (status, now_iso(), order_id))
+        event = {
+            "id": "evt_test_" + uuid.uuid4().hex[:20], "type": "order." + status,
+            "created_at": now_iso(), "mode": "sandbox",
+            "data": {"order_id": order_id, "merchant_order_id": row["merchant_order_id"],
+                     "status": status, "amount_minor": row["amount_minor"],
+                     "currency": row["currency"]},
+        }
         db.execute(
             """INSERT INTO events(id, merchant_id, order_id, event_type, payload_json, created_at)
                VALUES(?,?,?,?,?,?)""",
@@ -303,7 +360,6 @@ def list_events(
     offset: int = Query(default=0, ge=0),
     merchant=Depends(merchant_auth),
 ):
-    """List only the authenticated merchant's unsigned sandbox events."""
     with connect() as db:
         rows = db.execute(
             """SELECT id, order_id, event_type, payload_json, created_at
@@ -311,21 +367,59 @@ def list_events(
                ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?""",
             (merchant["merchant_id"], limit, offset),
         ).fetchall()
-        total = db.execute(
-            "SELECT COUNT(*) AS count FROM events WHERE merchant_id=?",
-            (merchant["merchant_id"],),
-        ).fetchone()["count"]
+        total = db.execute("SELECT COUNT(*) AS count FROM events WHERE merchant_id=?",
+                           (merchant["merchant_id"],)).fetchone()["count"]
     return {
-        "items": [
-            {"id": row["id"], "order_id": row["order_id"],
-             "type": row["event_type"], "event": json.loads(row["payload_json"]),
-             "created_at": row["created_at"], "signature": None,
-             "mode": "sandbox"}
-            for row in rows
-        ],
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-        "mode": "sandbox",
+        "items": [{"id": row["id"], "order_id": row["order_id"], "type": row["event_type"],
+                   "event": json.loads(row["payload_json"]), "created_at": row["created_at"],
+                   "signature": None, "mode": "sandbox"} for row in rows],
+        "total": total, "limit": limit, "offset": offset, "mode": "sandbox",
         "note": "Events are simulated, unsigned, and not delivered to webhook URLs.",
     }
+
+
+@app.post("/v1/sandbox/files", status_code=201)
+def upload_sandbox_file(file: UploadFile = File(...), merchant=Depends(merchant_auth)):
+    """Upload a small non-payment test asset to the merchant's private B2 bucket."""
+    content_type = (file.content_type or "application/octet-stream").lower()
+    if content_type not in ALLOWED_FILE_TYPES:
+        raise HTTPException(status_code=415, detail="Only PDF, PNG, JPEG, and plain-text test files are allowed")
+    content = file.file.read(MAX_SANDBOX_FILE_BYTES + 1)
+    if not content or len(content) > MAX_SANDBOX_FILE_BYTES:
+        raise HTTPException(status_code=413, detail="File must be between 1 byte and 5 MB")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(file.filename or "upload.bin").name)[:100]
+    file_id = "file_test_" + uuid.uuid4().hex[:20]
+    object_key = f"sandbox/{merchant['merchant_id']}/{file_id}-{safe_name}"
+    client = b2_client()
+    try:
+        client.upload_fileobj(BytesIO(content), os.environ["B2_BUCKET_NAME"], object_key,
+                              ExtraArgs={"ContentType": content_type})
+    except Exception:
+        raise HTTPException(status_code=502, detail="Could not store the test file in B2")
+    created_at = now_iso()
+    with connect() as db:
+        db.execute(
+            """INSERT INTO sandbox_files(id, merchant_id, object_key, filename, content_type, size_bytes, created_at)
+               VALUES(?,?,?,?,?,?,?)""",
+            (file_id, merchant["merchant_id"], object_key, safe_name, content_type, len(content), created_at),
+        )
+    return {"id": file_id, "filename": safe_name, "content_type": content_type,
+            "size_bytes": len(content), "mode": "sandbox", "created_at": created_at}
+
+
+@app.get("/v1/sandbox/files")
+def list_sandbox_files(
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    merchant=Depends(merchant_auth),
+):
+    with connect() as db:
+        rows = db.execute(
+            """SELECT id, filename, content_type, size_bytes, created_at
+               FROM sandbox_files WHERE merchant_id=?
+               ORDER BY created_at DESC LIMIT ? OFFSET ?""",
+            (merchant["merchant_id"], limit, offset),
+        ).fetchall()
+        total = db.execute("SELECT COUNT(*) AS count FROM sandbox_files WHERE merchant_id=?",
+                           (merchant["merchant_id"],)).fetchone()["count"]
+    return {"items": rows, "total": total, "limit": limit, "offset": offset, "mode": "sandbox"}
