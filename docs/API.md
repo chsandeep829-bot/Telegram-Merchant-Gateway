@@ -47,6 +47,10 @@ GET /v1/orders/{order_id}
 
 Only the authenticated merchant's orders can be retrieved.
 
+## Dashboard workflow
+
+Open `/dashboard`, enter the sandbox key and secret, then use **Create test order** to create a pending test record. The order table includes controls to simulate success or failure. The returned event is displayed locally in the event preview panel; it is not sent to a webhook URL.
+
 ## Simulate an outcome
 
 The development-only route `POST /sandbox/orders/{order_id}/simulate?status=pending|succeeded|failed` changes a test record only. The response contains an unsigned example event; no webhook is sent. A simulated `succeeded` status is not proof of payment and must never trigger real fulfilment.
