@@ -69,3 +69,31 @@ GET /v1/events?limit=25&offset=0
 Requires the merchant's sandbox headers. Results include only events belonging to the authenticated merchant. Each item contains the event ID, type, order ID, parsed event payload, creation time, `signature: null`, and `mode: "sandbox"`. Pagination follows the same 1–100 limit and non-negative offset rules as the orders endpoint.
 
 Events are recorded only when the sandbox simulator changes a test order. They are unsigned examples, are not sent to webhook URLs, and do not represent payment confirmations.
+
+
+## Upload a sandbox test file to private B2 storage
+
+`POST /v1/sandbox/files` accepts a multipart form field named `file`. It requires merchant sandbox headers and configured B2 credentials. Allowed types are PDF, PNG, JPEG, and plain text; maximum size is 5 MB.
+
+Example:
+
+```bash
+curl -X POST http://localhost:8000/v1/sandbox/files \
+  -H "X-TMG-API-Key: YOUR_TEST_KEY" \
+  -H "X-TMG-API-Secret: YOUR_TEST_SECRET" \
+  -F "file=@sample.txt"
+```
+
+The object is stored under a server-generated merchant-scoped key in the configured private B2 bucket. The API does not return a public URL.
+
+## List sandbox file metadata
+
+```http
+GET /v1/sandbox/files?limit=25&offset=0
+```
+
+Returns only the authenticated merchant's file metadata. The file bytes remain private in B2.
+
+## Storage configuration
+
+Set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` to use Turso. Set `B2_ENDPOINT`, `B2_REGION`, `B2_BUCKET_NAME`, `B2_KEY_ID`, and `B2_APPLICATION_KEY` to enable B2 uploads. Without Turso variables, local SQLite is used for development and tests. B2 file upload routes return HTTP 503 until all B2 settings are present.
