@@ -97,3 +97,50 @@ def test_rotating_credentials_invalidates_previous_pair(client):
         "amount_minor": 100, "currency": "INR", "merchant_order_id": "old-key"
     })
     assert response.status_code == 401
+
+
+
+def test_simulated_events_are_persisted_and_listed(client):
+    _, headers = merchant_headers("event-owner")
+    order = client.post("/v1/orders", headers=headers, json={
+        "amount_minor": 725, "currency": "INR", "merchant_order_id": "event-order"
+    }).json()
+    simulated = client.post(
+        f"/sandbox/orders/{order['id']}/simulate",
+        params={"status": "succeeded"}, headers=headers
+    )
+    assert simulated.status_code == 200
+    event_id = simulated.json()["event"]["id"]
+
+    listed = client.get("/v1/events", headers=headers)
+    assert listed.status_code == 200
+    body = listed.json()
+    assert body["mode"] == "sandbox"
+    assert body["total"] == 1
+    assert body["items"][0]["id"] == event_id
+    assert body["items"][0]["signature"] is None
+    assert body["items"][0]["event"]["data"]["status"] == "succeeded"
+
+
+def test_event_history_is_scoped_to_authenticated_merchant(client):
+    _, first = merchant_headers("event-merchant-one")
+    _, second = merchant_headers("event-merchant-two")
+    order = client.post("/v1/orders", headers=first, json={
+        "amount_minor": 100, "currency": "INR", "merchant_order_id": "private-event"
+    }).json()
+    client.post(
+        f"/sandbox/orders/{order['id']}/simulate",
+        params={"status": "failed"}, headers=first
+    )
+
+    first_events = client.get("/v1/events", headers=first).json()
+    second_events = client.get("/v1/events", headers=second).json()
+    assert first_events["total"] == 1
+    assert second_events["total"] == 0
+    assert second_events["items"] == []
+
+
+def test_event_history_pagination_validation(client):
+    _, headers = merchant_headers()
+    assert client.get("/v1/events?limit=0", headers=headers).status_code == 422
+    assert client.get("/v1/events?limit=101", headers=headers).status_code == 422
