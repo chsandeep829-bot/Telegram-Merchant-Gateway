@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TMG Merchant Sandbox</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1020;--panel:#111a2c;--line:#26334c;--muted:#9aa9c2;--blue:#5794ff}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 80% 0,#17264a,transparent 36%),var(--bg);color:#eef4ff;font:15px system-ui,sans-serif}
+main{max-width:1050px;margin:42px auto;padding:0 18px}.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:clamp(26px,4vw,38px);margin:0}.sub{color:var(--muted);margin:8px 0 26px}.pill{border:1px solid #34517d;color:#9dc1ff;border-radius:999px;padding:6px 11px;font-size:12px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:20px;margin:16px 0;box-shadow:0 14px 40px #0002}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:650px){.grid{grid-template-columns:1fr}}
+label{display:block;color:#b8c6dc;font-size:13px;margin-bottom:6px}input{width:100%;padding:12px;border-radius:9px;border:1px solid #33435f;background:#0b1324;color:white}
+button{border:0;border-radius:9px;padding:11px 15px;background:var(--blue);color:#071326;font-weight:700;cursor:pointer;margin-top:12px}button.secondary{background:#263650;color:#e5efff}
+.row{display:flex;gap:10px;align-items:end;flex-wrap:wrap}.row>div{flex:1;min-width:180px}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.stat{background:#0b1324;border:1px solid var(--line);border-radius:12px;padding:14px}.stat b{display:block;font-size:25px;margin-top:5px}
+.muted{color:var(--muted)}.status{font-size:12px;border-radius:20px;padding:4px 8px;background:#25334a}.status.succeeded{color:#8ce0b2}.status.failed{color:#ffaaaa}
+.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:650px}th,td{text-align:left;padding:12px 9px;border-bottom:1px solid var(--line);font-size:13px}th{color:#9fb1cc}
+#message{min-height:22px;color:#9dc1ff;margin-top:10px}.warning{font-size:12px;color:#f0c98b;line-height:1.5}
+</style></head><body><main>
+<div class="top"><div><h1>Merchant Sandbox</h1><div class="sub">Telegram Merchant Gateway · developer preview</div></div><span class="pill">SANDBOX ONLY</span></div>
+<section class="panel"><h2>Connect test credentials</h2><p class="muted">Use the sandbox API key and secret issued by your Telegram bot. Credentials stay in this page's memory and clear when you reload.</p>
+<div class="grid"><div><label for="key">Sandbox API key</label><input id="key" autocomplete="off" placeholder="tmg_test_…"></div><div><label for="secret">Sandbox API secret</label><input id="secret" type="password" autocomplete="off" placeholder="tmg_secret_test_…"></div></div>
+<button id="connect">Connect dashboard</button> <button id="clear" class="secondary">Clear credentials</button><div id="message" role="status"></div></section>
+<section class="panel"><div class="top"><h2>Order overview</h2><button id="refresh" class="secondary">Refresh orders</button></div>
+<div class="stats"><div class="stat"><span class="muted">Total test orders</span><b id="total">—</b></div><div class="stat"><span class="muted">Pending</span><b id="pending">—</b></div><div class="stat"><span class="muted">Completed (simulated)</span><b id="succeeded">—</b></div></div>
+<div class="row" style="margin-top:18px"><div><label for="filter">Search merchant order ID</label><input id="filter" placeholder="Search orders…"></div></div>
+<div class="table-wrap"><table><thead><tr><th>Order ID</th><th>Merchant reference</th><th>Amount</th><th>Status</th><th>Created</th></tr></thead><tbody id="orders"><tr><td colspan="5" class="muted">Connect your sandbox credentials to load orders.</td></tr></tbody></table></div></section>
+<p class="warning">Important: this is a test dashboard. Statuses are simulated and do not prove a customer paid. Do not use it to fulfil real orders, collect payment credentials, or handle real funds.</p>
+</main><script>
+let credentials=null;let orders=[];const el=id=>document.getElementById(id);
+function say(text){el("message").textContent=text}
+function money(minor,currency){return new Intl.NumberFormat(undefined,{style:"currency",currency}).format(minor/100)}
+function safe(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function render(){const q=el("filter").value.trim().toLowerCase();const shown=orders.filter(o=>(o.merchant_order_id||"").toLowerCase().includes(q));
+el("total").textContent=orders.length;el("pending").textContent=orders.filter(o=>o.status==="pending").length;el("succeeded").textContent=orders.filter(o=>o.status==="succeeded").length;
+el("orders").innerHTML=shown.length?shown.map(o=>'<tr><td>'+safe(o.id)+'</td><td>'+safe(o.merchant_order_id)+'</td><td>'+money(o.amount_minor,o.currency)+'</td><td><span class="status '+safe(o.status)+'">'+safe(o.status)+'</span></td><td>'+new Date(o.created_at).toLocaleString()+'</td></tr>').join(''):'<tr><td colspan="5" class="muted">No matching sandbox orders.</td></tr>'}
+async function load(){if(!credentials){say("Enter credentials first.");return}say("Loading sandbox orders…");try{const r=await fetch("/v1/orders?limit=100",{headers:{"X-TMG-API-Key":credentials.key,"X-TMG-API-Secret":credentials.secret}});const data=await r.json();if(!r.ok)throw new Error(data.detail||"Request failed");orders=data.items||[];render();say("Connected · loaded "+orders.length+" of "+data.total+" sandbox orders.")}catch(e){say("Could not load orders: "+e.message)}}
+el("connect").onclick=()=>{const key=el("key").value.trim(),secret=el("secret").value;if(!key||!secret){say("Enter both sandbox credentials.");return}credentials={key,secret};load()};
+el("refresh").onclick=load;el("filter").oninput=render;
+el("clear").onclick=()=>{credentials=null;orders=[];el("key").value="";el("secret").value="";render();el("total").textContent=el("pending").textContent=el("succeeded").textContent="—";say("Credentials cleared from page memory.")};
+</script></body></html>
