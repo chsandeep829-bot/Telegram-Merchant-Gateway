@@ -12,7 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Query
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 DB_PATH = os.getenv("TMG_DB_PATH", "tmg_sandbox.db")
@@ -166,6 +167,12 @@ def health():
     return {"ok": True, "mode": "sandbox"}
 
 
+@app.get("/dashboard", response_class=HTMLResponse)
+def dashboard():
+    page = Path(__file__).with_name("dashboard.html")
+    return HTMLResponse(page.read_text(encoding="utf-8"))
+
+
 @app.post("/v1/orders", status_code=201)
 def create_order(payload: CreateOrder, merchant=Depends(merchant_auth)):
     order_id = "ord_test_" + uuid.uuid4().hex[:20]
@@ -190,6 +197,31 @@ def create_order(payload: CreateOrder, merchant=Depends(merchant_auth)):
         "status": "pending",
         "mode": "sandbox",
         "created_at": timestamp,
+    }
+
+
+@app.get("/v1/orders")
+def list_orders(
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    merchant=Depends(merchant_auth),
+):
+    """List only the authenticated merchant's sandbox orders."""
+    with connect() as db:
+        rows = db.execute(
+            "SELECT * FROM orders WHERE merchant_id=? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (merchant["merchant_id"], limit, offset),
+        ).fetchall()
+        total = db.execute(
+            "SELECT COUNT(*) AS count FROM orders WHERE merchant_id=?",
+            (merchant["merchant_id"],),
+        ).fetchone()["count"]
+    return {
+        "items": [{**order_dict(row), "mode": "sandbox"} for row in rows],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "mode": "sandbox",
     }
 
 
