@@ -5,7 +5,8 @@ A Telegram-first merchant-management and payment-integration project. The curren
 ## What is implemented
 
 - Telegram bot commands for sandbox merchant registration and test credential rotation/revocation.
-- FastAPI backend with merchant-authenticated test order creation and lookup.
+- FastAPI backend with merchant-authenticated test order creation, lookup, and merchant-scoped order listing.
+- Responsive merchant sandbox dashboard at `/dashboard` with order search and simulated-status summary.
 - SQLite persistence for merchants, credentials, and sandbox orders.
 - Development-only order status simulator.
 - API tests and GitHub Actions test workflow.
@@ -35,7 +36,7 @@ pip install -r requirements.txt
 uvicorn app:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Open `http://127.0.0.1:8000/docs` for the sandbox API documentation.
+Open `http://127.0.0.1:8000/dashboard` for the merchant sandbox dashboard, or `http://127.0.0.1:8000/docs` for the API documentation.
 
 Run the Telegram bot separately after setting `TELEGRAM_BOT_TOKEN` in your local environment:
 
@@ -65,6 +66,7 @@ A simulated `succeeded` status is never evidence that money moved and must not t
 .
 ├── app.py
 ├── bot.py
+├── dashboard.html
 ├── requirements.txt
 ├── Dockerfile
 ├── tests/test_api.py
