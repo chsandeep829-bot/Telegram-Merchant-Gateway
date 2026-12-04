@@ -3,8 +3,9 @@
 ## Requirements
 
 - Python 3.11 or newer
-- A Telegram bot token created through Telegram's official BotFather (optional; needed only to run the bot)
-- Fake test data only
+- Telegram bot token only if you want to run the bot
+- Turso database and Backblaze B2 bucket for cloud persistence/storage
+- Fake sandbox data only
 
 ## Install
 
@@ -17,26 +18,24 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Set `TELEGRAM_BOT_TOKEN` only in your local environment if you want to run the bot. Do not commit it.
+Export the variables from `.env` into your shell or configure them in your deployment platform. Set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` to use Turso. If they are blank, the app uses local SQLite for development/tests.
 
-## Run the API
+For B2 uploads, set `B2_ENDPOINT`, `B2_REGION`, `B2_BUCKET_NAME`, `B2_KEY_ID`, and `B2_APPLICATION_KEY`. Use the endpoint displayed in the B2 bucket details and a restricted application key for a private bucket. Never commit these values.
+
+## Run
 
 ```bash
 uvicorn app:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Open the interactive sandbox API docs at `http://127.0.0.1:8000/docs`.
+Open `http://127.0.0.1:8000/docs`.
 
 ## Run the Telegram bot
-
-In a second terminal, with the same virtual environment and database path:
 
 ```bash
 export TELEGRAM_BOT_TOKEN="your-test-bot-token"
 python bot.py
 ```
-
-Open a private chat with your bot and use `/start`, `/register`, and `/credentials`. The bot issues test credentials only.
 
 ## Run tests
 
@@ -44,18 +43,13 @@ Open a private chat with your bot and use `/start`, `/register`, and `/credentia
 pytest -q
 ```
 
-## Test an order
+## Sandbox file API
 
-Use the API key and secret returned once by the bot:
+- `POST /v1/sandbox/files` — multipart form field `file`; accepts PDF, PNG, JPEG, or plain text up to 5 MB. Requires merchant sandbox headers and configured B2.
+- `GET /v1/sandbox/files` — lists only the authenticated merchant's uploaded file metadata.
 
-```bash
-curl -X POST http://127.0.0.1:8000/v1/orders \
-  -H "X-TMG-API-Key: YOUR_TEST_KEY" \
-  -H "X-TMG-API-Secret: YOUR_TEST_SECRET" \
-  -H "Content-Type: application/json" \
-  -d '{"amount_minor":1250,"currency":"INR","merchant_order_id":"demo-001"}'
-```
+Files are stored privately in B2. The API does not make uploaded files public and does not accept real payment credentials, card data, UPI PINs, OTPs, or financial authentication secrets.
 
-Then retrieve the order using `GET /v1/orders/{order_id}`. To demonstrate state transitions, call the sandbox-only `POST /sandbox/orders/{order_id}/simulate?status=succeeded` endpoint.
+## Important
 
-**Important:** simulated statuses are not payment confirmations. Do not connect this sandbox to real fulfilment, real customer payments, or real funds.
+The API's simulated order statuses are not payment confirmations. Do not connect sandbox outcomes to real fulfilment or real customer payments.
