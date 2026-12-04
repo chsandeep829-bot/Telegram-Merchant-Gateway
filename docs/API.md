@@ -58,3 +58,14 @@ The development-only route `POST /sandbox/orders/{order_id}/simulate?status=pend
 ## Live-provider boundary
 
 A future authorised business must use its contracted provider's official hosted checkout and APIs. The provider is the source of truth for payment status, refunds, disputes, and settlement. Do not collect card data, UPI PINs, OTPs, or payment passwords here.
+
+
+## List simulated sandbox events
+
+```http
+GET /v1/events?limit=25&offset=0
+```
+
+Requires the merchant's sandbox headers. Results include only events belonging to the authenticated merchant. Each item contains the event ID, type, order ID, parsed event payload, creation time, `signature: null`, and `mode: "sandbox"`. Pagination follows the same 1–100 limit and non-negative offset rules as the orders endpoint.
+
+Events are recorded only when the sandbox simulator changes a test order. They are unsigned examples, are not sent to webhook URLs, and do not represent payment confirmations.
