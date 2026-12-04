@@ -65,6 +65,16 @@ def init_db() -> None:
             updated_at TEXT NOT NULL,
             UNIQUE(merchant_id, merchant_order_id)
         );
+        CREATE TABLE IF NOT EXISTS events (
+            id TEXT PRIMARY KEY,
+            merchant_id TEXT NOT NULL REFERENCES merchants(id),
+            order_id TEXT NOT NULL REFERENCES orders(id),
+            event_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_events_merchant_created
+            ON events(merchant_id, created_at DESC);
         """)
 
 
@@ -275,7 +285,47 @@ def simulate_order(
             "currency": row["currency"],
         },
     }
-    # Demonstration signature only. The client secret is not stored/recoverable,
-    # so this endpoint returns a clearly-labelled unsigned event.
+    # Persist only a sandbox event. It remains unsigned and is never delivered.
+    with connect() as db:
+        db.execute(
+            """INSERT INTO events(id, merchant_id, order_id, event_type, payload_json, created_at)
+               VALUES(?,?,?,?,?,?)""",
+            (event["id"], merchant["merchant_id"], order_id, event["type"],
+             json.dumps(event, separators=(",", ":")), event["created_at"]),
+        )
     return {"event": event, "signature": None,
             "note": "Simulated test event only; no webhook was sent and no money moved."}
+
+
+@app.get("/v1/events")
+def list_events(
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    merchant=Depends(merchant_auth),
+):
+    """List only the authenticated merchant's unsigned sandbox events."""
+    with connect() as db:
+        rows = db.execute(
+            """SELECT id, order_id, event_type, payload_json, created_at
+               FROM events WHERE merchant_id=?
+               ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?""",
+            (merchant["merchant_id"], limit, offset),
+        ).fetchall()
+        total = db.execute(
+            "SELECT COUNT(*) AS count FROM events WHERE merchant_id=?",
+            (merchant["merchant_id"],),
+        ).fetchone()["count"]
+    return {
+        "items": [
+            {"id": row["id"], "order_id": row["order_id"],
+             "type": row["event_type"], "event": json.loads(row["payload_json"]),
+             "created_at": row["created_at"], "signature": None,
+             "mode": "sandbox"}
+            for row in rows
+        ],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "mode": "sandbox",
+        "note": "Events are simulated, unsigned, and not delivered to webhook URLs.",
+    }
